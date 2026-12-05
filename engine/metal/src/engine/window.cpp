@@ -236,7 +236,7 @@ struct PromptBufs {
         kcur, vcur, iqr, ikr, qcur, qcurh, qidx, scores, qids, part, XQ, xqh, logits, ids, wts, bcnt, boff, eoff, tiles, meta,
         stok, sw, pos, XS, HS, YE, yr, gsh, ush, hh, ys, sgv, WD, WU, Wqkv, Wz, Wal, Wbe, Wout, Wq, Wk, Wv, Wiq, Wik, Wr,
         Wsg, Wshg, Wshu, Wshd, yf, Wcat, pemb, pembh, pkey, pval, keyn, qn, gated, normW, Wpk, Wpv, mixr, GU,
-        lanchor, lmprev, lns, ltmp, lflag;   // a looped core's chunk rows (loop.inc pc_loop_*): the core's input, the last pass's output, the mixer's normed rows, the rank rows, the after-</think> flags
+        lanchor, lmprev, lns, ltmp, lflag, lnsh, ltmph, lup, ldl;   // a looped core's chunk rows (loop.inc pc_loop_*): the core's input, the last pass's output, the mixer's normed rows, the rank rows, the after-</think> flags
     // Buffer has no releasing destructor. Keep each allocation once for workspace growth.
     std::vector<mtl::Buffer> owned;
 };
@@ -446,6 +446,8 @@ private:
     void pc_loop_rows(const int64_t* tokens, int nT, int64_t pos0);      // host: the chunk rows' after-</think> flags
     bool pc_loop_step(std::vector<mtl::Dispatch>& ds, int l, int pass, int nT, int cur_inj);   // before a layer: true when R was made whole
     void pc_loop_lora(std::vector<mtl::Dispatch>& ds, int l, int t, int nT);                   // the block LoRA of (pass_, l, t) onto the block output
+    void pc_loop_gemm(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& A, const mtl::Buffer& B, size_t b_off, const mtl::Buffer& Y, int M, int Nn, int K);   // Y[t] = Ah[t] . Bh rows on the matrix units
+    void pc_loop_act16(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& x, const mtl::Buffer& xh, size_t n);                                                   // fp32 rows -> fp16
 public:
     bool looped() const { return lp_ != nullptr; }
     bool loop_chain() const;   // STRATA_METAL_LOOP_PROMPT=chain: the looped core reads its prompt through the prompt chain (loop.inc)

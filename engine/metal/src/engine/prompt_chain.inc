@@ -180,6 +180,7 @@ bool Window::pc_setup(int C) {
     if (had_on_) b.mixr = F32(MT * N);
     if (lp_ != nullptr) {   // a looped core's chunk rows (loop.inc pc_loop_*); 128 = kLoopMaxRank
         b.lanchor = F32(MT * HC * N); b.lmprev = F32(MT * HC * N); b.lns = F32(MT * HC * N); b.ltmp = F32(MT * 128); b.lflag = F32(MT);
+        b.lnsh = F16(MT * HC * N); b.ltmph = F16(MT * 128); b.lup = F32(MT * HC * N); b.ldl = F32(MT * N);   // the GEMM route's fp16 operands and products
     }
     b.Wpk = F16((size_t) G_HCD * N); b.Wpv = F16((size_t) N * N);
     // b.meta's gate/up and down grids are mm_scan's to write, one layer's worth per layer, from the plan (pc_chunk):

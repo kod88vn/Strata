@@ -156,3 +156,29 @@ kernel void loop_copy(device const float* src [[buffer(0)]], device float* dst [
     const uint i = tg * LTG + tid;
     if (i < n) dst[i] = src[i];
 }
+
+// ---- the prompt chain's looped core (loop.inc pc_loop_*, STRATA_METAL_LOOP_PROMPT=chain): the low-rank products are fp16 GEMMs on the
+// matrix units (dense_mm.metal gemm_f16); these two add their results ----
+struct AddArgs { uint out_dim, gated; float cd; };
+
+// y[t, o] += d[t, o] * s_t, s_t = (gated && flag[t] > 0.5 ? cd : 1)   (loop_lora_b / loop_lora_b_gated with the product done)
+//                                                                 grid (ceil(out / 256), n_tok)
+kernel void loop_add_rows(device const float* d [[buffer(0)]], device float* y [[buffer(1)]], device const float* flag [[buffer(2)]],
+                          constant AddArgs& p [[buffer(3)]], uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    const uint o = tg.x * LTG + tid, t = tg.y;
+    if (o >= p.out_dim) return;
+    const size_t i = (size_t) t * p.out_dim + o;
+    y[i] += d[i] * (p.gated != 0 && flag[t] > 0.5f ? p.cd : 1.0f);
+}
+
+// R[t, j] = x + dk[j] * x + g[j] * up[t, j]   (loop_mix_comb with the up product done; x = R[t, j])
+//                                                                 grid (hc_dim / 256, n_tok)
+kernel void loop_mix_add(device const float* up [[buffer(0)]], device const float* g [[buffer(1)]], device const float* dk [[buffer(2)]],
+                         device float* R [[buffer(3)]], constant HcArgs& p [[buffer(4)]],
+                         uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    const uint j = tg.x * LTG + tid, t = tg.y;
+    if (j >= p.hc_dim) return;
+    const size_t idx = (size_t) t * p.hc_dim + j;
+    const float xv = R[idx];
+    R[idx] = xv + dk[j] * xv + g[j] * up[idx];
+}

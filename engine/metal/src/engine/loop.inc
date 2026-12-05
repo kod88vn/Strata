@@ -51,6 +51,17 @@ bool loop_json_str_is(const std::string& s, const char* key, const char* want) {
     i = s.find('"', s.find(':', i + k.size()));
     return i != std::string::npos && s.compare(i + 1, std::strlen(want), want) == 0 && s[i + 1 + std::strlen(want)] == '"';
 }
+// STRATA_METAL_LOOP_PROMPT: "chain" = the looped core reads its prompt through the prompt chain, its low-rank products (the block LoRAs, the mixer's
+// down / up) as fp16 GEMMs on the matrix units like the chain's dense projections; "chain32" = the same with the window's FP32 kernels (loop.metal)
+// on the chunk rows (the reference, slower); anything else = decode windows
+int loop_chain_mode() {
+    static const int mode = [] {
+        const char* e = std::getenv("STRATA_METAL_LOOP_PROMPT");
+        const std::string s = e ? e : "";
+        return s == "chain" ? 1 : s == "chain32" ? 2 : 0;
+    }();
+    return mode;
+}
 }  // namespace
 
 void loop_adapter_set(const char* path, int passes) {
@@ -75,6 +86,7 @@ struct Window::LoopA {
     int entry_rank = 0, mixer_rank = 0, hooks = 0;
     int lib = -1;
     mtl::Buffer W;                         // every weight (FP32), the offsets below index it (bytes)
+    mtl::Buffer Wh;                        // W as fp16 for the prompt chain's GEMMs (the same offsets, halved); only with STRATA_METAL_LOOP_PROMPT=chain
     struct Lora { size_t a = 0, b = 0; uint32_t in = 0, out = 0, rank = 0; };
     std::map<int64_t, Lora> lora;          // (pass, layer, target)
     static int64_t key(int pass, int l, int t) { return ((int64_t) pass * 256 + l) * kLoopT + t; }
@@ -329,6 +341,11 @@ bool Window::loop_open(std::string& err) {
                  g_loop_path.c_str(), L.T, L.core_start, L.core_end, L.coda, L.hooks, L.entry_rank, L.mixer_rank,
                  (double) blob.size() * 4 / 1e6);
     lp_ = lp.release();
+    if (loop_chain_mode() == 1 && lp_->dual) {   // the prompt chain's GEMM operands: every weight once more as fp16
+        lp_->Wh = cx_->alloc(blob.size() * 2);
+        _Float16* h = lp_->Wh.as<_Float16>();
+        for (size_t i = 0; i < blob.size(); ++i) h[i] = (_Float16) blob[i];
+    }
     return true;
 }
 
@@ -533,8 +550,29 @@ void Window::loop_layers(std::vector<mtl::Dispatch>& ds, int Tn, int64_t pos0) {
 // ---- the looped core in the prompt chain (prompt_chain.inc pc_chunk): loop_layers' order on the chunk's buffers (pb_), for the
 // dual-coda file (strata_dual_coda_loop_v1).  Opt-in: STRATA_METAL_LOOP_PROMPT=chain; without it a looped core reads its prompt in decode windows.
 bool Window::loop_chain() const {
-    static const bool on = [] { const char* e = std::getenv("STRATA_METAL_LOOP_PROMPT"); return e != nullptr && std::string(e) == "chain"; }();
-    return on && lp_ != nullptr && lp_->dual && lp_->core_start >= 2 && lp_->core_end < G_NL;
+    return loop_chain_mode() != 0 && lp_ != nullptr && lp_->dual && lp_->core_start >= 2 && lp_->core_end < G_NL;
+}
+// Y[t][n] = Ah[t] . Bh[n] (fp32) on the matrix units: prompt_chain's gemm (dense_mm.metal gemm_f16; K is dynamic) for the looped core's low-rank products
+void Window::pc_loop_gemm(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& A, const mtl::Buffer& B, size_t b_off, const mtl::Buffer& Y, int M, int Nn, int K) {
+    int tm = 64, tn = Nn <= 64 ? 32 : 64;
+    gemm_tile(cx_->device_name(), Nn, K, tm, tn);
+    const std::string fn = "gemm_f16_" + std::to_string(tm) + "_" + std::to_string(tn) + "_4";
+    PcGemmArgs g{M, Nn, K, 0};
+    mtl::Dispatch d;
+    d.p = P(pb_.lib, fn, {}, "pc:" + fn);
+    d.args = {mtl::Arg::B(A), mtl::Arg::B(B, b_off), mtl::Arg::B(Y), mtl::Arg::V(g)};
+    d.grid[0] = (uint32_t) ((Nn + tn - 1) / tn); d.grid[1] = (uint32_t) ((M + tm - 1) / tm); d.tg[0] = 128;
+    mtl::require_fit(d, "prompt-chain loop dispatch");
+    ds.push_back(std::move(d));
+}
+void Window::pc_loop_act16(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& x, const mtl::Buffer& xh, size_t n) {
+    const uint32_t nn = (uint32_t) n;
+    mtl::Dispatch d;
+    d.p = P(pb_.lib, "act_f16", {}, "pc:act_f16");
+    d.args = {mtl::Arg::B(x), mtl::Arg::B(xh), mtl::Arg::V(nn)};
+    d.grid[0] = (nn + 255) / 256; d.tg[0] = 256;
+    mtl::require_fit(d, "prompt-chain loop dispatch");
+    ds.push_back(std::move(d));
 }
 void Window::pc_loop_sched(std::vector<std::pair<int, int>>& s) const {
     s.clear();
@@ -597,11 +635,21 @@ bool Window::pc_loop_step(std::vector<mtl::Dispatch>& ds, int l, int pass, int n
     struct { uint32_t n_embd, hc, hc_dim, rank; float eps; } da{N, HC, hd, rk, 1e-6f}, ca{N, HC, hd, rk, eps_};
     struct { uint32_t in_dim, out_dim, rank, x_stride, y_stride; } la{hd, 0, rk, hd, 0};
     D(L.lib, "loop_dual_norm", "loop_dual_norm", {mtl::Arg::B(b.R), mtl::Arg::B(b.lmprev), mtl::Arg::B(L.W, m.norm), mtl::Arg::B(b.lns), mtl::Arg::V(da)}, 1, (uint32_t) nT);
-    D(L.lib, "loop_lora_a", "loop_lora_a", {mtl::Arg::B(b.lns), mtl::Arg::B(L.W, m.a), mtl::Arg::B(b.ltmp), mtl::Arg::V(la)}, rk, (uint32_t) nT);
     const uint32_t nsil = (uint32_t) nT * rk;
-    D(L.lib, "loop_silu", "loop_silu", {mtl::Arg::B(b.ltmp), mtl::Arg::V(nsil)}, (nsil + 255) / 256, 1);
-    D(L.lib, "loop_mix_comb", "loop_mix_comb", {mtl::Arg::B(b.R), mtl::Arg::B(b.ltmp), mtl::Arg::B(L.W, m.b), mtl::Arg::B(L.W, m.g[(size_t) pass - 1]),
-                                                mtl::Arg::B(L.W, m.dk[(size_t) pass - 1]), mtl::Arg::B(b.R), mtl::Arg::V(ca)}, (hd + 255) / 256, (uint32_t) nT);
+    if (loop_chain_mode() == 1) {   // down and up on the matrix units (fp16 operands), the SiLU between them and the gated add as before
+        pc_loop_act16(ds, b.lns, b.lnsh, (size_t) nT * hd);
+        pc_loop_gemm(ds, b.lnsh, L.Wh, m.a / 2, b.ltmp, nT, (int) rk, (int) hd);
+        D(L.lib, "loop_silu", "loop_silu", {mtl::Arg::B(b.ltmp), mtl::Arg::V(nsil)}, (nsil + 255) / 256, 1);
+        pc_loop_act16(ds, b.ltmp, b.ltmph, (size_t) nsil);
+        pc_loop_gemm(ds, b.ltmph, L.Wh, m.b / 2, b.lup, nT, (int) hd, (int) rk);
+        D(L.lib, "loop_mix_add", "loop_mix_add", {mtl::Arg::B(b.lup), mtl::Arg::B(L.W, m.g[(size_t) pass - 1]), mtl::Arg::B(L.W, m.dk[(size_t) pass - 1]),
+                                                  mtl::Arg::B(b.R), mtl::Arg::V(ca)}, (hd + 255) / 256, (uint32_t) nT);
+    } else {
+        D(L.lib, "loop_lora_a", "loop_lora_a", {mtl::Arg::B(b.lns), mtl::Arg::B(L.W, m.a), mtl::Arg::B(b.ltmp), mtl::Arg::V(la)}, rk, (uint32_t) nT);
+        D(L.lib, "loop_silu", "loop_silu", {mtl::Arg::B(b.ltmp), mtl::Arg::V(nsil)}, (nsil + 255) / 256, 1);
+        D(L.lib, "loop_mix_comb", "loop_mix_comb", {mtl::Arg::B(b.R), mtl::Arg::B(b.ltmp), mtl::Arg::B(L.W, m.b), mtl::Arg::B(L.W, m.g[(size_t) pass - 1]),
+                                                    mtl::Arg::B(L.W, m.dk[(size_t) pass - 1]), mtl::Arg::B(b.R), mtl::Arg::V(ca)}, (hd + 255) / 256, (uint32_t) nT);
+    }
     return true;
 }
 // bo[t] += B_eff (A mixed[t]) for the (pass_, l, target) block LoRA, when there is one (loop_lora on the chunk's rows; the coda's
@@ -612,6 +660,20 @@ void Window::pc_loop_lora(std::vector<mtl::Dispatch>& ds, int l, int t, int nT) 
     const LoopA::Lora* q = L.find(pass_, l, t);
     if (q == nullptr) return;
     PromptBufs& b = pb_;
+    if (loop_chain_mode() == 1) {   // A then B on the matrix units from the chunk's fp16 block input (b.mixh), the delta added with the coda's cd_omega gate
+        const bool gated = L.dual && l >= L.core_end && (size_t) (l - L.core_end) < L.cd.size();
+        struct { uint32_t out_dim, gated; float cd; } aa{(uint32_t) N, gated ? 1u : 0u, gated ? L.cd[(size_t) (l - L.core_end)] : 1.0f};
+        pc_loop_gemm(ds, b.mixh, L.Wh, q->a / 2, b.ltmp, nT, (int) q->rank, N);
+        pc_loop_act16(ds, b.ltmp, b.ltmph, (size_t) nT * q->rank);
+        pc_loop_gemm(ds, b.ltmph, L.Wh, q->b / 2, b.ldl, nT, N, (int) q->rank);
+        mtl::Dispatch d;
+        d.p = P(L.lib, "loop_add_rows", {}, "loop_add_rows");
+        d.args = {mtl::Arg::B(b.ldl), mtl::Arg::B(b.bo), mtl::Arg::B(b.lflag), mtl::Arg::V(aa)};
+        d.grid[0] = (uint32_t) ((N + 255) / 256); d.grid[1] = (uint32_t) nT; d.tg[0] = 256;
+        mtl::require_fit(d, "prompt-chain loop dispatch");
+        ds.push_back(std::move(d));
+        return;
+    }
     struct { uint32_t in_dim, out_dim, rank, x_stride, y_stride; } a{q->in, q->out, q->rank, (uint32_t) N, (uint32_t) N};
     mtl::Dispatch d1, d2;
     d1.p = P(L.lib, "loop_lora_a", {}, "loop_lora_a");
