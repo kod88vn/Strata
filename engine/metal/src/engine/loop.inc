@@ -530,3 +530,104 @@ void Window::loop_layers(std::vector<mtl::Dispatch>& ds, int Tn, int64_t pos0) {
     for (int l = L.core_end; l < G_NL; ++l) layer(ds, l, Tn, pos0);
 }
 
+// ---- the looped core in the prompt chain (prompt_chain.inc pc_chunk): loop_layers' order on the chunk's buffers (pb_), for the
+// dual-coda file (strata_dual_coda_loop_v1).  Opt-in: STRATA_METAL_LOOP_PROMPT=chain; without it a looped core reads its prompt in decode windows.
+bool Window::loop_chain() const {
+    static const bool on = [] { const char* e = std::getenv("STRATA_METAL_LOOP_PROMPT"); return e != nullptr && std::string(e) == "chain"; }();
+    return on && lp_ != nullptr && lp_->dual && lp_->core_start >= 2 && lp_->core_end < G_NL;
+}
+void Window::pc_loop_sched(std::vector<std::pair<int, int>>& s) const {
+    s.clear();
+    if (lp_ == nullptr) {
+        for (int l = 0; l < G_NL; ++l) s.push_back({l, 0});
+        return;
+    }
+    for (int l = 0; l < lp_->core_end; ++l) s.push_back({l, 0});
+    for (int p = 1; p < lp_->T; ++p)
+        for (int l = lp_->core_start; l < lp_->core_end; ++l) s.push_back({l, p});
+    for (int l = lp_->core_end; l < G_NL; ++l) s.push_back({l, 0});
+}
+// the chunk rows' after-</think> flags (loop_flags, for a chunk): row t is 1 from the sequence's first </think> on
+void Window::pc_loop_rows(const int64_t* tokens, int nT, int64_t pos0) {
+    if (lp_ == nullptr || !lp_->dual) return;
+    LoopA& L = *lp_;
+    constexpr int64_t kThinkEnd = 248069;
+    if (pos0 == 0 || pos0 <= L.close_pos) L.close_pos = INT64_MAX;
+    float* f = pb_.lflag.as<float>();
+    for (int t = 0; t < nT; ++t) {
+        if (L.close_pos == INT64_MAX && tokens[t] == kThinkEnd) L.close_pos = pos0 + t;
+        f[t] = pos0 + t >= L.close_pos ? 1.0f : 0.0f;
+    }
+}
+// before layer l of core pass `pass`: where loop_layers makes R whole (the core's first layer, every layer of an extra pass, the coda's
+// first layer) the last layer's pending write is applied to R (gr_norm with apply, its normed rows unused); the core's input is kept as
+// the anchor, an extra pass starts from the anchor with the last pass's output as m_prev, and every extra-pass layer mixes m_prev in first.
+// True: R is whole, the layer's first read applies nothing.
+bool Window::pc_loop_step(std::vector<mtl::Dispatch>& ds, int l, int pass, int nT, int cur_inj) {
+    if (lp_ == nullptr) return false;
+    LoopA& L = *lp_;
+    if (pass == 0 && l != L.core_start && l != L.core_end) return false;
+    PromptBufs& b = pb_;
+    auto D = [&](int lib, const char* fn, const std::string& key, std::vector<mtl::Arg> a, uint32_t gx, uint32_t gy) {
+        mtl::Dispatch d;
+        d.p = P(lib, fn, {}, key);
+        d.args = std::move(a);
+        d.grid[0] = gx; d.grid[1] = gy; d.tg[0] = 256;
+        mtl::require_fit(d, "prompt-chain loop dispatch");
+        ds.push_back(std::move(d));
+    };
+    const uint32_t hd = (uint32_t) (HC * N), nall = (uint32_t) nT * hd;
+    auto copy = [&](const mtl::Buffer& src, const mtl::Buffer& dst) {
+        D(L.lib, "loop_copy", "loop_copy", {mtl::Arg::B(src), mtl::Arg::B(dst), mtl::Arg::V(nall)}, (nall + 255) / 256, 1);
+    };
+    {
+        GrArgs a{N, HC, LR, (uint32_t) nT, 1u, eps_};
+        D(b.lib, "gr_norm", "pc:gr_norm", {mtl::Arg::B(b.R), mtl::Arg::B(b.bo), mtl::Arg::B(b.inj[cur_inj]),
+                                           mtl::Arg::B(W_, T("blk." + std::to_string(l) + ".hc_attn_norm.weight").offset), mtl::Arg::B(b.xn), mtl::Arg::V(a)},
+          HC, (uint32_t) nT);
+    }
+    if (pass == 0) {
+        if (l == L.core_start) copy(b.R, b.lanchor);
+        return true;
+    }
+    if (l == L.core_start) { copy(b.R, b.lmprev); copy(b.lanchor, b.R); }
+    // the mixer (loop_mixer's dual branch): R = x + sigmoid(gate) * up(silu(down(rms(m_prev - x) * (1 + norm)))), eps 1e-6
+    const LoopA::Mix& m = L.mix[(size_t) (l - L.core_start)];
+    const uint32_t rk = (uint32_t) L.mixer_rank;
+    struct { uint32_t n_embd, hc, hc_dim, rank; float eps; } da{N, HC, hd, rk, 1e-6f}, ca{N, HC, hd, rk, eps_};
+    struct { uint32_t in_dim, out_dim, rank, x_stride, y_stride; } la{hd, 0, rk, hd, 0};
+    D(L.lib, "loop_dual_norm", "loop_dual_norm", {mtl::Arg::B(b.R), mtl::Arg::B(b.lmprev), mtl::Arg::B(L.W, m.norm), mtl::Arg::B(b.lns), mtl::Arg::V(da)}, 1, (uint32_t) nT);
+    D(L.lib, "loop_lora_a", "loop_lora_a", {mtl::Arg::B(b.lns), mtl::Arg::B(L.W, m.a), mtl::Arg::B(b.ltmp), mtl::Arg::V(la)}, rk, (uint32_t) nT);
+    const uint32_t nsil = (uint32_t) nT * rk;
+    D(L.lib, "loop_silu", "loop_silu", {mtl::Arg::B(b.ltmp), mtl::Arg::V(nsil)}, (nsil + 255) / 256, 1);
+    D(L.lib, "loop_mix_comb", "loop_mix_comb", {mtl::Arg::B(b.R), mtl::Arg::B(b.ltmp), mtl::Arg::B(L.W, m.b), mtl::Arg::B(L.W, m.g[(size_t) pass - 1]),
+                                                mtl::Arg::B(L.W, m.dk[(size_t) pass - 1]), mtl::Arg::B(b.R), mtl::Arg::V(ca)}, (hd + 255) / 256, (uint32_t) nT);
+    return true;
+}
+// bo[t] += B_eff (A mixed[t]) for the (pass_, l, target) block LoRA, when there is one (loop_lora on the chunk's rows; the coda's
+// delta times cd_omega after </think>)
+void Window::pc_loop_lora(std::vector<mtl::Dispatch>& ds, int l, int t, int nT) {
+    if (lp_ == nullptr) return;
+    LoopA& L = *lp_;
+    const LoopA::Lora* q = L.find(pass_, l, t);
+    if (q == nullptr) return;
+    PromptBufs& b = pb_;
+    struct { uint32_t in_dim, out_dim, rank, x_stride, y_stride; } a{q->in, q->out, q->rank, (uint32_t) N, (uint32_t) N};
+    mtl::Dispatch d1, d2;
+    d1.p = P(L.lib, "loop_lora_a", {}, "loop_lora_a");
+    d1.args = {mtl::Arg::B(b.mixed), mtl::Arg::B(L.W, q->a), mtl::Arg::B(b.ltmp), mtl::Arg::V(a)};
+    d1.grid[0] = q->rank; d1.grid[1] = (uint32_t) nT; d1.tg[0] = 256;
+    mtl::require_fit(d1, "prompt-chain loop dispatch");
+    ds.push_back(std::move(d1));
+    if (L.dual && l >= L.core_end && (size_t) (l - L.core_end) < L.cd.size()) {
+        const float cd = L.cd[(size_t) (l - L.core_end)];
+        d2.p = P(L.lib, "loop_lora_b_gated", {}, "loop_lora_b_gated");
+        d2.args = {mtl::Arg::B(b.ltmp), mtl::Arg::B(L.W, q->b), mtl::Arg::B(b.bo), mtl::Arg::V(a), mtl::Arg::B(b.lflag), mtl::Arg::V(cd)};
+    } else {
+        d2.p = P(L.lib, "loop_lora_b", {}, "loop_lora_b");
+        d2.args = {mtl::Arg::B(b.ltmp), mtl::Arg::B(L.W, q->b), mtl::Arg::B(b.bo), mtl::Arg::V(a)};
+    }
+    d2.grid[0] = (q->out + 255) / 256; d2.grid[1] = (uint32_t) nT; d2.tg[0] = 256;
+    mtl::require_fit(d2, "prompt-chain loop dispatch");
+    ds.push_back(std::move(d2));
+}

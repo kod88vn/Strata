@@ -178,6 +178,9 @@ bool Window::pc_setup(int C) {
     b.pemb = F32(MT * N); b.pembh = F16(MT * N); b.pkey = F32(MT * G_HCD); b.pval = F32(MT * N); b.keyn = F32(MT * G_HCD);
     b.qn = F32(MT * G_HCD); b.gated = F32(MT * G_HCD); b.normW = F32(MT * G_HCD);
     if (had_on_) b.mixr = F32(MT * N);
+    if (lp_ != nullptr) {   // a looped core's chunk rows (loop.inc pc_loop_*); 128 = kLoopMaxRank
+        b.lanchor = F32(MT * HC * N); b.lmprev = F32(MT * HC * N); b.lns = F32(MT * HC * N); b.ltmp = F32(MT * 128); b.lflag = F32(MT);
+    }
     b.Wpk = F16((size_t) G_HCD * N); b.Wpv = F16((size_t) N * N);
     // b.meta's gate/up and down grids are mm_scan's to write, one layer's worth per layer, from the plan (pc_chunk):
     // the v2 tile is the layer's quant type's, so one grid for the whole chunk cannot be right (src/moe_tiles.h)
@@ -293,6 +296,7 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
         for (int c = 1; c < HC; ++c) std::memcpy(r + (size_t) c * N, r, (size_t) N * 4);
     }
     if (ple_on_) std::memcpy(b.pemb.as<float>(), cur.ple.data(), (size_t) nT * N * 4);
+    pc_loop_rows(tokens, nT, pos0);   // (a looped core: the rows' after-</think> flags; nothing otherwise)
     b.host_ms += now_ms() - th0;
     std::vector<mtl::Dispatch> ds;
     ds.reserve(2400);
@@ -355,10 +359,16 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
         cur_inj = 1 - cur_inj;
     };
     const int hp = hp_;
-    int gi = 0, qi = 0;
-    for (int l = 0; l < G_NL; ++l) {
+    // the layers in order, each with its core pass: every layer once (pass 0) when stock; a looped core's layers come again per extra pass (loop.inc)
+    std::vector<std::pair<int, int>> sched;
+    pc_loop_sched(sched);
+    for (const auto& step : sched) {
+        const int l = step.first;
+        pass_ = step.second;
+        const int gi = loop_gi(l), qi = loop_qi(l);   // the layer's state slots (stock: its own; an extra pass: the slots after the model's)
         const std::string bl = "blk." + std::to_string(l) + ".";
-        hc_read(bl + "hc_attn", l > 0 && !(l == 1 && ple_on_));
+        const bool whole = pc_loop_step(ds, l, pass_, nT, cur_inj);   // a looped core: R made whole before this layer (false when stock)
+        hc_read(bl + "hc_attn", l > 0 && !(l == 1 && ple_on_) && !whole);
         if (l % G_QI != G_QI - 1) {
             dq(T(bl + "ssm_out.weight"), b.Wout);
             PcGdnPArgs ga{(uint32_t) nT, G_HK, G_HV, G_CONV, eps_, 0};
@@ -405,7 +415,7 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
                                           mtl::Arg::B(b.ygh), mtl::Arg::B(b.yg), mtl::Arg::V(ga)},
                   G_HV, nT, 128);
             gemm(b.ygh, b.Wout, b.bo, nT, N, G_ZV);
-            ++gi;
+            pc_loop_lora(ds, l, kAttn, nT);   // (strata_dual_coda_loop_v1: the block input to the block output; nothing when stock)
         } else {
             dq(T(bl + "attn_q.weight"), b.Wq);
             dq(T(bl + "attn_k.weight"), b.Wk);
@@ -459,7 +469,7 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
                 act16(b.XQ, b.xqh, (size_t) nT * G_QOUT);
             }
             gemm(b.xqh, b.Wout, b.bo, nT, N, G_QOUT);
-            ++qi;
+            pc_loop_lora(ds, l, kAttn, nT);   // (strata_dual_coda_loop_v1: the block input to the block output; nothing when stock)
         }
         // ---- MoE
         hc_read(bl + "hc_ffn", true);
@@ -630,7 +640,8 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
         const uint32_t oa[2] = {(uint32_t) nT, N};
         D(P_(b.lib, "moe_out"), {mtl::Arg::B(b.yr), mtl::Arg::B(b.ys), mtl::Arg::B(b.sgv), mtl::Arg::B(b.bo), mtl::Arg::V(oa)},
           (nT * N + 255) / 256, 1, 256);
-        if (taps_on_ && tap_slot_[l] >= 0) tap_dispatch(ds, l, b.R, b.bo, b.inj[cur_inj], tap_pro_buf(b.C + MAXT), nT);   // DFlash2
+        pc_loop_lora(ds, l, kMlp, nT);   // (strata_dual_coda_loop_v1: the MoE input to the MoE output)
+        if (taps_on_ && tap_slot_[l] >= 0 && loop_tap_here(l)) tap_dispatch(ds, l, b.R, b.bo, b.inj[cur_inj], tap_pro_buf(b.C + MAXT), nT);   // DFlash2
         if (l == 0 && ple_on_) {
             // layer 0's FFN write applied to R, then the PLE block (as the window: msl/ple.metal over nT rows)
             GrArgs a{N, HC, LR, (uint32_t) nT, 1u, eps_};
@@ -656,6 +667,7 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
                mtl::Arg::B(b.R), mtl::Arg::V(pa2)}, HC * N / 256, nT, 256);
         }
     }
+    pass_ = 0;
     // every row's final residual (the last write applied): the drafter's prompt rows
     {
         GrArgs a{N, HC, LR, (uint32_t) nT, 1u, eps_};

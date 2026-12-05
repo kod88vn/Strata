@@ -235,7 +235,8 @@ struct PromptBufs {
     mtl::Buffer R, R2, bo, inj[2], xn, xnh, V, loh, mixed, mixh, qkv, z, al, be, yg, ygh, gqn, gkn, gvc, ggb, gkq, go, qfull,
         kcur, vcur, iqr, ikr, qcur, qcurh, qidx, scores, qids, part, XQ, xqh, logits, ids, wts, bcnt, boff, eoff, tiles, meta,
         stok, sw, pos, XS, HS, YE, yr, gsh, ush, hh, ys, sgv, WD, WU, Wqkv, Wz, Wal, Wbe, Wout, Wq, Wk, Wv, Wiq, Wik, Wr,
-        Wsg, Wshg, Wshu, Wshd, yf, Wcat, pemb, pembh, pkey, pval, keyn, qn, gated, normW, Wpk, Wpv, mixr, GU;
+        Wsg, Wshg, Wshu, Wshd, yf, Wcat, pemb, pembh, pkey, pval, keyn, qn, gated, normW, Wpk, Wpv, mixr, GU,
+        lanchor, lmprev, lns, ltmp, lflag;   // a looped core's chunk rows (loop.inc pc_loop_*): the core's input, the last pass's output, the mixer's normed rows, the rank rows, the after-</think> flags
     // Buffer has no releasing destructor. Keep each allocation once for workspace growth.
     std::vector<mtl::Buffer> owned;
 };
@@ -440,8 +441,14 @@ private:
     void loop_entry(std::vector<mtl::Dispatch>& ds, int p, int ntok);
     void loop_mixer(std::vector<mtl::Dispatch>& ds, int p, int step, int ntok);
     void loop_layers(std::vector<mtl::Dispatch>& ds, int Tn, int64_t pos0);
+    // the looped core in the prompt chain (prompt_chain.inc pc_chunk; defined in loop.inc)
+    void pc_loop_sched(std::vector<std::pair<int, int>>& sched) const;   // (layer, core pass) in the order they run
+    void pc_loop_rows(const int64_t* tokens, int nT, int64_t pos0);      // host: the chunk rows' after-</think> flags
+    bool pc_loop_step(std::vector<mtl::Dispatch>& ds, int l, int pass, int nT, int cur_inj);   // before a layer: true when R was made whole
+    void pc_loop_lora(std::vector<mtl::Dispatch>& ds, int l, int t, int nT);                   // the block LoRA of (pass_, l, t) onto the block output
 public:
     bool looped() const { return lp_ != nullptr; }
+    bool loop_chain() const;   // STRATA_METAL_LOOP_PROMPT=chain: the looped core reads its prompt through the prompt chain (loop.inc)
 private:
     // ---- DFlash2 (dflash2.inc)
     struct Df2;
@@ -4087,9 +4094,9 @@ bool prompt_run_rows(const int64_t* tokens, int64_t n, int64_t pos0,
                      const std::function<bool(const float*, int64_t, int64_t, std::string&)>& on_chunk, std::string& err) {
     if (g_window == nullptr) { err = "metal prompt: the decode window is not up yet"; return false; }
     static const bool windows_env = std::getenv("STRATA_METAL_PROMPT") && std::string(std::getenv("STRATA_METAL_PROMPT")) == "window";
-    // shortcut: a looped core (--loop-adapter) reads its prompt in decode windows (MAXT rows each, slower); the prompt
-    // chain and the prompt GEMMs have no extra passes yet - port prompt_chain.inc when long prompts matter
-    const bool windows = windows_env || g_window->looped();
+    // a looped core (--loop-adapter) reads its prompt in decode windows (MAXT rows each, slower) unless STRATA_METAL_LOOP_PROMPT=chain
+    // asks for the prompt chain's extra passes (loop.inc pc_loop_*: the dual-coda file, not streaming); the prompt GEMMs have none yet
+    const bool windows = windows_env || (g_window->looped() && !(g_window->loop_chain() && !g_window->streaming()));
     static const int64_t min_rows = std::getenv("STRATA_METAL_PROMPT_MIN") ? std::atoll(std::getenv("STRATA_METAL_PROMPT_MIN")) : 32;
     if (!windows && !g_window->streaming() && n >= min_rows) return g_window->prompt(tokens, n, pos0, on_chunk, err);
     if (!windows && g_window->streaming()) {
