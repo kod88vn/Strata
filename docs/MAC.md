@@ -181,6 +181,16 @@ Each token reads 64 layers' experts instead of 48, so decode is slower. Limits: 
 chain or prompt GEMMs, so long prompts are slow), `--batch` is refused, the conversation cache is off. DFlash2 drafting works with it
 (a tapped core layer is tapped on its last pass): greedy output is the same with and without the drafter.
 
+**The looped core in the prompt chain (opt-in).** `STRATA_METAL_LOOP_PROMPT=chain` reads the prompt through the prompt chain when the
+adapter is a dual-coda Loop file (`strata_dual_coda_loop_v1`, the Loop file of Qwen4-35B-A3B) and the Mac holds the model in memory.
+The chain then runs the core's extra passes itself: each pass with its own GDN state and K/V, the mixer before every core layer, the
+per-pass LoRAs, and the coda's LoRAs with their `</think>` gate. The low-rank products run as fp16 GEMMs on the matrix units;
+`STRATA_METAL_LOOP_PROMPT=chain32` keeps the adapter's FP32 kernels. Without the variable nothing changes. Other adapter layouts and a
+streaming Mac keep the decode windows. **Measured on:** Mac Studio M5 Ultra, 96 GB, macOS 27, Qwen4-35B-A3B Ultra pack with its Loop
+file, 2 passes, 32,768-token prompts, chunks of 4096, two prompts per start: decode windows 269 and 271 tok/s; `chain` 2,368 and 3,935,
+and 3,542 and 3,934 in a second start; `chain32` 3,062 and 3,318; without the adapter 4,762 and 5,327. The rows are not bit-identical to
+the decode windows' rows (the prompt chain's rows are not without an adapter either).
+
 ## Measured (M5 Max, 128 GB)
 
 **Measured on:** Apple M5 Max, 128 GB, macOS 27.2, Qwen3.8-Flash-Next packs, greedy, 200 generated tokens, Strata engine version
@@ -298,6 +308,7 @@ For testing. All are off unless set; the defaults are described above.
 | `STRATA_METAL_PROMPT_GEMM=0` | A streaming Mac: no prompt GEMM kernels (they need macOS 26). Set by Strata on macOS below 26 |
 | `COOP_K4=0` | Skip the matrix-layout probe (it compiles a macOS 26 kernel); the M4 tile choice is used. Set by Strata on macOS below 26 |
 | `STRATA_METAL_PROMPT_CHUNK=N` | Prompt chunk size (default 2048 resident; see streaming above) |
+| `STRATA_METAL_LOOP_PROMPT=chain` / `=chain32` | With `--loop-adapter` (a dual-coda Loop file, model in memory): read the prompt through the prompt chain instead of decode windows. `chain32` keeps the adapter's FP32 kernels (slower) |
 | `STRATA_METAL_MTP_Q8=0` | The draft layer's matrices in BF16 instead of Q8_0 |
 | `STRATA_METAL_MTP_CHAIN=0` | One GPU submission per draft step instead of one per round |
 | `STRATA_METAL_FUSE=0`, `STRATA_METAL_LAZY_FOLD=0` | Turn off two decode fusions (same tokens, slower) |

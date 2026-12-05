@@ -39726,6 +39726,43 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_LOOP_PROMPT",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/loop.inc",
+     "line": 59,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MAC.md:184",
+    "docs/MAC.md:188",
+    "docs/MAC.md:311"
+   ],
+   "first_commit": "c8d13ddf87",
+   "first_date": "2026-12-05",
+   "since": null,
+   "last_commit": "614dea22e5",
+   "last_date": "2026-12-05",
+   "status": "opt-in",
+   "owner": "metal/engine",
+   "note": "[reviewed] With --loop-adapter (dual-coda Loop file, resident Mac): chain = the looped core runs in the prompt chain, low-rank products as fp16 GEMMs; chain32 = the same with the adapter's FP32 kernels; unset = decode windows (docs/MAC.md).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_MATH",
    "backends": [
     "metal"
