@@ -178,6 +178,38 @@ int main() {
         const double e = rel(R.as<float>(), ref);
         check(e < TOL, "cross-pass mixer (in place): rel err " + sci(e));
     }
+    // ---- the prompt chain's adds (loop.inc pc_loop_*, STRATA_METAL_LOOP_PROMPT=chain): y += d * s_t (plain and gated by the rows' flags), R = x + dk x + g up
+    {
+        struct AddArgs { uint32_t out_dim, gated; float cd; };
+        const uint32_t outd = N;
+        const float cd = 0.375f;
+        const std::vector<float> d = rnd((size_t) NT * outd, 0.5f), y0 = rnd((size_t) NT * outd, 1.0f);
+        std::vector<float> fl(NT);
+        for (uint32_t t = 0; t < NT; ++t) fl[t] = t % 2 ? 1.0f : 0.0f;
+        for (uint32_t gated = 0; gated < 2; ++gated) {
+            std::vector<double> ref(y0.begin(), y0.end());
+            for (uint32_t t = 0; t < NT; ++t)
+                for (uint32_t o = 0; o < outd; ++o)
+                    ref[(size_t) t * outd + o] += (double) d[(size_t) t * outd + o] * (gated && fl[t] > 0.5f ? (double) cd : 1.0);
+            mtl::Buffer bd = up(d), y = up(y0), bf = up(fl);
+            AddArgs aa{outd, gated, cd};
+            run("loop_add_rows", {mtl::Arg::B(bd), mtl::Arg::B(y), mtl::Arg::B(bf), mtl::Arg::V(aa)}, (outd + 255) / 256, NT);
+            const double e = rel(y.as<float>(), ref);
+            check(e < TOL, std::string("loop_add_rows (") + (gated ? "gated by the flags" : "plain") + "): rel err " + sci(e));
+        }
+        const std::vector<float> uv = rnd((size_t) NT * HD, 0.5f), g = rnd(HD, 0.3f), dk = rnd(HD, 0.3f);
+        std::vector<double> ref((size_t) NT * HD);
+        for (uint32_t t = 0; t < NT; ++t)
+            for (uint32_t j = 0; j < HD; ++j) {
+                const size_t i = (size_t) t * HD + j;
+                ref[i] = x[i] + (double) dk[j] * x[i] + (double) g[j] * uv[i];
+            }
+        mtl::Buffer bu = up(uv), bg = up(g), bdk = up(dk), R = up(x);
+        HcArgs ha{N, HC, HD, RANK, EPS};
+        run("loop_mix_add", {mtl::Arg::B(bu), mtl::Arg::B(bg), mtl::Arg::B(bdk), mtl::Arg::B(R), mtl::Arg::V(ha)}, HD / 256, NT);
+        const double e = rel(R.as<float>(), ref);
+        check(e < TOL, "loop_mix_add (in place): rel err " + sci(e));
+    }
     std::printf("%s\n", failures ? "loop_parity: FAILED" : "loop_parity: all passed");
     return failures ? 1 : 0;
 }
